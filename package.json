@@ -1,0 +1,30 @@
+{
+	"name": "pi-amp-agents",
+	"version": "0.1.0",
+	"description": "Pi extension that loads Amp-compatible AGENTS.md guidance, @mentions, and documentation globs.",
+	"type": "module",
+	"keywords": ["pi-package", "pi-extension", "agents.md", "amp"],
+	"pi": {
+		"extensions": ["./extensions"]
+	},
+	"scripts": {
+		"check": "biome check --write --error-on-warnings . && tsc --noEmit",
+		"format": "biome format --write .",
+		"lint": "biome lint .",
+		"test": "vitest run"
+	},
+	"dependencies": {
+		"fast-glob": "^3.3.3",
+		"minimatch": "^10.0.1"
+	},
+	"peerDependencies": {
+		"@mariozechner/pi-coding-agent": "*"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "2.3.5",
+		"@mariozechner/pi-coding-agent": "*",
+		"@types/node": "^22.15.3",
+		"typescript": "^5.8.3",
+		"vitest": "^3.1.2"
+	}
+}
