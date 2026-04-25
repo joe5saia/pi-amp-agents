@@ -43,55 +43,141 @@ interface RawAmpAgentsConfig {
 	readonly ignoredDirectories?: unknown;
 }
 
-const triggerTools = new Set<TriggerTool>(["read", "edit", "write", "grep", "find", "ls"]);
+const triggerToolValues = ["read", "edit", "write", "grep", "find", "ls"] satisfies readonly TriggerTool[];
+const triggerTools: ReadonlySet<string> = new Set(triggerToolValues);
 
-function readBoolean(value: unknown, fallback: boolean): boolean {
-	return typeof value === "boolean" ? value : fallback;
+type RawConfigField = keyof RawAmpAgentsConfig;
+
+function readMode(value: unknown, fallback: AmpMode): AmpMode {
+	if (value === undefined) {
+		return fallback;
+	}
+	if (value === "augment-pi" || value === "amp-strict") {
+		return value;
+	}
+	throw new Error('Amp agents config field "mode" must be "augment-pi" or "amp-strict".');
 }
 
-function readPositiveInteger(value: unknown, fallback: number): number {
-	return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : fallback;
+function readBoolean(value: unknown, field: RawConfigField, fallback: boolean): boolean {
+	if (value === undefined) {
+		return fallback;
+	}
+	if (typeof value === "boolean") {
+		return value;
+	}
+	throw new Error(`Amp agents config field "${field}" must be a boolean.`);
 }
 
-function readStringArray(value: unknown, fallback: readonly string[]): readonly string[] {
-	return Array.isArray(value) && value.every((item) => typeof item === "string") ? value : fallback;
+function readPositiveInteger(value: unknown, field: RawConfigField, fallback: number): number {
+	if (value === undefined) {
+		return fallback;
+	}
+	if (typeof value === "number" && Number.isInteger(value) && value > 0) {
+		return value;
+	}
+	throw new Error(`Amp agents config field "${field}" must be a positive integer.`);
+}
+
+function readStringArray(value: unknown, field: RawConfigField, fallback: readonly string[]): readonly string[] {
+	if (value === undefined) {
+		return fallback;
+	}
+	if (Array.isArray(value) && value.every((item): item is string => typeof item === "string")) {
+		return value;
+	}
+	throw new Error(`Amp agents config field "${field}" must be an array of strings.`);
 }
 
 function readTriggerTools(value: unknown, fallback: readonly TriggerTool[]): readonly TriggerTool[] {
-	if (!Array.isArray(value)) {
+	if (value === undefined) {
 		return fallback;
 	}
-	const parsed = value.filter(
-		(item): item is TriggerTool => typeof item === "string" && triggerTools.has(item as TriggerTool),
+	if (Array.isArray(value) && value.every(isTriggerTool)) {
+		return value;
+	}
+	throw new Error(
+		`Amp agents config field "triggerTools" must be an array containing only: ${triggerToolValues.join(", ")}.`,
 	);
-	return parsed.length > 0 ? parsed : fallback;
+}
+
+function isTriggerTool(value: unknown): value is TriggerTool {
+	return typeof value === "string" && triggerTools.has(value);
+}
+
+function isMissingConfigFileError(error: unknown): boolean {
+	return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+
+function parseRawAmpAgentsConfig(rawConfig: string, configPath: string): RawAmpAgentsConfig {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(rawConfig);
+	} catch (error: unknown) {
+		throw new Error(`Failed to parse Amp agents config at ${configPath}.`, { cause: error });
+	}
+
+	if (!isRawAmpAgentsConfig(parsed)) {
+		throw new Error(`Amp agents config at ${configPath} must be a JSON object.`);
+	}
+	return parsed;
+}
+
+function isRawAmpAgentsConfig(value: unknown): value is RawAmpAgentsConfig {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export async function loadAmpAgentsConfig(cwd: string): Promise<AmpAgentsConfig> {
 	const configPath = path.join(cwd, ".pi", "amp-agents.json");
-	let raw: RawAmpAgentsConfig;
+	let rawConfig: string;
 	try {
-		raw = JSON.parse(await readFile(configPath, "utf-8")) as RawAmpAgentsConfig;
+		rawConfig = await readFile(configPath, "utf-8");
 	} catch (error: unknown) {
-		if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+		if (isMissingConfigFileError(error)) {
 			return DEFAULT_CONFIG;
 		}
-		return DEFAULT_CONFIG;
+		throw new Error(`Failed to read Amp agents config at ${configPath}.`, { cause: error });
 	}
 
+	const raw = parseRawAmpAgentsConfig(rawConfig, configPath);
+
 	return {
-		mode: raw.mode === "amp-strict" ? "amp-strict" : "augment-pi",
-		stopAtHome: readBoolean(raw.stopAtHome, DEFAULT_CONFIG.stopAtHome),
-		includeAmpSystemFiles: readBoolean(raw.includeAmpSystemFiles, DEFAULT_CONFIG.includeAmpSystemFiles),
-		includeAmpUserFiles: readBoolean(raw.includeAmpUserFiles, DEFAULT_CONFIG.includeAmpUserFiles),
+		mode: readMode(raw.mode, DEFAULT_CONFIG.mode),
+		stopAtHome: readBoolean(raw.stopAtHome, "stopAtHome", DEFAULT_CONFIG.stopAtHome),
+		includeAmpSystemFiles: readBoolean(
+			raw.includeAmpSystemFiles,
+			"includeAmpSystemFiles",
+			DEFAULT_CONFIG.includeAmpSystemFiles,
+		),
+		includeAmpUserFiles: readBoolean(
+			raw.includeAmpUserFiles,
+			"includeAmpUserFiles",
+			DEFAULT_CONFIG.includeAmpUserFiles,
+		),
 		triggerTools: readTriggerTools(raw.triggerTools, DEFAULT_CONFIG.triggerTools),
-		enforceBeforeMutation: readBoolean(raw.enforceBeforeMutation, DEFAULT_CONFIG.enforceBeforeMutation),
-		maxGuidanceFileBytes: readPositiveInteger(raw.maxGuidanceFileBytes, DEFAULT_CONFIG.maxGuidanceFileBytes),
-		maxMentionGlobMatches: readPositiveInteger(raw.maxMentionGlobMatches, DEFAULT_CONFIG.maxMentionGlobMatches),
+		enforceBeforeMutation: readBoolean(
+			raw.enforceBeforeMutation,
+			"enforceBeforeMutation",
+			DEFAULT_CONFIG.enforceBeforeMutation,
+		),
+		maxGuidanceFileBytes: readPositiveInteger(
+			raw.maxGuidanceFileBytes,
+			"maxGuidanceFileBytes",
+			DEFAULT_CONFIG.maxGuidanceFileBytes,
+		),
+		maxMentionGlobMatches: readPositiveInteger(
+			raw.maxMentionGlobMatches,
+			"maxMentionGlobMatches",
+			DEFAULT_CONFIG.maxMentionGlobMatches,
+		),
 		allowAbsoluteMentionsFromProjectFiles: readBoolean(
 			raw.allowAbsoluteMentionsFromProjectFiles,
+			"allowAbsoluteMentionsFromProjectFiles",
 			DEFAULT_CONFIG.allowAbsoluteMentionsFromProjectFiles,
 		),
-		ignoredDirectories: readStringArray(raw.ignoredDirectories, DEFAULT_CONFIG.ignoredDirectories),
+		ignoredDirectories: readStringArray(
+			raw.ignoredDirectories,
+			"ignoredDirectories",
+			DEFAULT_CONFIG.ignoredDirectories,
+		),
 	};
 }
