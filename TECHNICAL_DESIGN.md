@@ -165,12 +165,11 @@ pi-amp-agents/
   extensions/
     amp-agents.ts
   src/
-    amp-discovery.ts
-    amp-mentions.ts
-    amp-globs.ts
-    amp-state.ts
-    amp-render.ts
+    amp-agents-runtime.ts
     amp-config.ts
+    amp-globs.ts
+    amp-mentions.ts
+    amp-state.ts
 ```
 
 `package.json`:
@@ -198,60 +197,14 @@ pi-amp-agents/
 
 ```ts
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import { registerAmpAgentsGuidance } from "../src/amp-agents-runtime.js";
 
-export default function ampAgentsExtension(pi: ExtensionAPI) {
-  const state = createAmpGuidanceState();
-
-  pi.on("session_start", async (_event, ctx) => {
-    await state.initialize(ctx.cwd);
-  });
-
-  pi.on("before_agent_start", async (event, ctx) => {
-    state.rememberPiLoadedContext(event.systemPromptOptions.contextFiles ?? []);
-    await state.activateFromPrompt(event.prompt);
-
-    const promptAppend = state.renderStaticSystemPromptAppend();
-    if (!promptAppend) return;
-
-    return {
-      systemPrompt: `${event.systemPrompt}\n\n${promptAppend}`,
-    };
-  });
-
-  pi.on("tool_call", async (event, ctx) => {
-    await state.observeToolCall(event, ctx.cwd);
-  });
-
-  pi.on("tool_result", async (event, ctx) => {
-    await state.observeToolResult(event, ctx.cwd);
-  });
-
-  pi.on("context", async (event) => {
-    const guidance = state.renderDynamicContextMessage();
-    if (!guidance) return;
-
-    return {
-      messages: [
-        ...event.messages,
-        {
-          role: "custom",
-          customType: "amp-agents-guidance",
-          content: guidance,
-          display: false,
-          timestamp: Date.now(),
-        },
-      ],
-    };
-  });
-
-  pi.registerCommand("agents-md", {
-    description: "List or reload Amp-compatible AGENTS.md guidance",
-    handler: async (args, ctx) => {
-      await handleAgentsMdCommand(args, ctx, state);
-    },
-  });
+export default function ampAgentsExtension(pi: ExtensionAPI): void {
+  registerAmpAgentsGuidance(pi);
 }
 ```
+
+`registerAmpAgentsGuidance()` owns all Pi hook wiring, config loading, dynamic context injection, mutation gating, and `/agents-md` command handling. This keeps the extension entry point hard to misuse: callers cannot forget to establish the prompt baseline or register one of the lifecycle hooks.
 
 ---
 

@@ -79,9 +79,9 @@ export class AmpGuidanceState {
 		await this.loadStartupAgentFiles();
 	}
 
-	rememberPiLoadedContext(contextFiles: readonly ContextFile[]): void {
+	async rememberPiLoadedContext(contextFiles: readonly ContextFile[]): Promise<void> {
 		for (const contextFile of contextFiles) {
-			this.piLoadedContextPaths.add(path.resolve(contextFile.path));
+			this.piLoadedContextPaths.add(await normalizeExistingPath(contextFile.path));
 		}
 		if (this.config?.mode === "amp-strict" && contextFiles.length > 0) {
 			this.diagnostics.push(
