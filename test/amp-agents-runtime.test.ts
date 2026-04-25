@@ -61,6 +61,51 @@ describe("registerAmpAgentsGuidance", () => {
 		expect(pi.notifications[0]?.message).toContain(path.join(cwd, "AGENTS.md"));
 	});
 
+	it("injects directly mentioned guidance from agent files", async () => {
+		const cwd = await createTempProject();
+		await writeProjectFile(cwd, "AGENTS.md", "See @docs/style.md\n");
+		await writeProjectFile(cwd, "docs/style.md", "Use mentioned style guidance.\n");
+		const pi = new FakePi(cwd);
+		registerAmpAgentsGuidance(pi.asExtensionApi(), { configOverrides: testConfig });
+
+		await pi.emit("session_start", { type: "session_start" });
+		const [result] = await pi.emit("before_agent_start", beforeAgentStartEvent());
+
+		expect(result).toEqual({
+			systemPrompt: expect.stringContaining("Use mentioned style guidance."),
+		});
+	});
+
+	it("activates conditional mentioned guidance from observed paths", async () => {
+		const cwd = await createTempProject();
+		await writeProjectFile(cwd, "AGENTS.md", "See @docs/typescript.md\n");
+		await writeProjectFile(
+			cwd,
+			"docs/typescript.md",
+			"---\nglobs:\n  - '*.ts'\n---\nUse mentioned TypeScript guidance.\n",
+		);
+		const pi = new FakePi(cwd);
+		registerAmpAgentsGuidance(pi.asExtensionApi(), { configOverrides: testConfig, now: () => 123 });
+
+		await pi.emit("session_start", { type: "session_start" });
+		const [beforeStartResult] = await pi.emit("before_agent_start", beforeAgentStartEvent());
+		await pi.emit("tool_call", readToolCallEvent("src/App.ts"));
+		const [contextResult] = await pi.emit("context", { type: "context", messages: [] });
+
+		expect(beforeStartResult).toEqual({
+			systemPrompt: expect.not.stringContaining("Use mentioned TypeScript guidance."),
+		});
+		expect(contextResult).toEqual({
+			messages: [
+				expect.objectContaining({
+					customType: "amp-agents-guidance",
+					content: expect.stringContaining("Use mentioned TypeScript guidance."),
+					timestamp: 123,
+				}),
+			],
+		});
+	});
+
 	it("reloads guidance through the registered command", async () => {
 		const cwd = await createTempProject();
 		await writeProjectFile(cwd, "AGENTS.md", "Use initial guidance.\n");

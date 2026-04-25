@@ -167,8 +167,7 @@ pi-amp-agents/
   src/
     amp-agents-runtime.ts
     amp-config.ts
-    amp-globs.ts
-    amp-mentions.ts
+    amp-mentioned-guidance.ts
     amp-state.ts
 ```
 
@@ -211,16 +210,13 @@ export default function ampAgentsExtension(pi: ExtensionAPI): void {
 ## State Model
 
 ```ts
-interface GuidanceFile {
+interface AgentGuidanceFile {
   id: string;
   path: string;
   dir: string;
-  kind: "agent" | "mentioned";
-  sourceAgentPath?: string;
+  kind: "agent";
   rawContent: string;
   body: string;
-  globs: GuidanceGlob[];
-  alwaysInclude: boolean;
   active: boolean;
   activationReason?: string;
 }
@@ -231,10 +227,26 @@ interface AgentFile {
   scope: "system" | "user" | "ancestor" | "cwd" | "subtree";
   active: boolean;
   content: string;
-  mentions: Mention[];
 }
 
-interface Mention {
+interface MentionedGuidanceCatalog {
+  indexAgentFile(source: AgentMentionSource): Promise<MentionedGuidanceChanges>;
+  observePath(filePath: string): MentionedGuidanceChanges;
+  snapshot(): MentionedGuidanceSnapshot;
+}
+
+interface MentionedGuidanceFile {
+  path: string;
+  sourceAgentPaths: string[];
+  rawContent: string;
+  body: string;
+  globs: GuidanceGlob[];
+  alwaysInclude: boolean;
+  active: boolean;
+  activationReason?: string;
+}
+
+interface MentionResolution {
   raw: string;
   sourcePath: string;
   resolvedPaths: string[];
@@ -244,18 +256,21 @@ interface Mention {
 interface GuidanceGlob {
   raw: string;
   matcherPattern: string;
-  baseDir?: string;
+  baseDir: string;
 }
 
 interface AmpGuidanceState {
   cwd: string;
   activeAgentFiles: Map<string, AgentFile>;
-  guidanceFiles: Map<string, GuidanceFile>;
+  guidanceFiles: Map<string, AgentGuidanceFile>;
+  mentionedGuidance: MentionedGuidanceCatalog;
   piLoadedContextPaths: Set<string>;
   observedPaths: Set<string>;
   diagnostics: string[];
 }
 ```
+
+`AmpGuidanceState` owns agent-file discovery, Pi context de-duplication, and rendering. Mention parsing, mention glob expansion, frontmatter parsing, and conditional mentioned-document activation are hidden behind `MentionedGuidanceCatalog` in `amp-mentioned-guidance.ts`.
 
 Use normalized absolute paths as map keys. Prefer `realpath()` when the file exists, falling back to `resolve()` for missing/new files.
 
@@ -399,7 +414,28 @@ Default: `false`, to avoid surprising users.
 
 ---
 
-## Mention Parsing
+## Mentioned Guidance Module
+
+`amp-mentioned-guidance.ts` exposes a small stateful catalog interface:
+
+```ts
+interface MentionedGuidanceCatalog {
+  indexAgentFile(source: AgentMentionSource): Promise<MentionedGuidanceChanges>;
+  observePath(filePath: string): MentionedGuidanceChanges;
+  snapshot(): MentionedGuidanceSnapshot;
+}
+```
+
+Internally it is split into:
+
+- a Markdown mention scanner
+- a mention resolver
+- a local filesystem/glob loader
+- a pure activation engine
+
+`AmpGuidanceState` should only use the catalog interface; it should not parse mentions, read mentioned files, normalize mentioned-doc globs, or activate pending mentioned guidance directly.
+
+### Mention Parsing
 
 Implement a lightweight Markdown scanner:
 
@@ -433,7 +469,7 @@ Do not attempt to parse emails or package names as file mentions.
 
 ---
 
-## Frontmatter Parsing
+### Frontmatter Parsing
 
 Pi already exports frontmatter helpers from:
 
@@ -475,7 +511,7 @@ Inject only the parsed body, not the raw frontmatter.
 
 ---
 
-## Glob Semantics
+### Glob Semantics
 
 Use `minimatch`.
 
@@ -484,24 +520,33 @@ Normalize all paths to POSIX separators before matching.
 Rules:
 
 ```ts
-function normalizeAmpGlob(glob: string, mentionedFileDir: string): NormalizedGlob {
-  if (glob.startsWith("./") || glob.startsWith("../")) {
+function normalizeAmpGlob(glob: string, mentionedFileDir: string, cwd: string): NormalizedGlob {
+  const trimmed = glob.trim();
+
+  if (trimmed.startsWith("./")) {
     return {
       baseDir: mentionedFileDir,
-      pattern: glob,
+      pattern: trimmed.slice(2),
     };
   }
 
-  if (glob.startsWith("/")) {
+  if (trimmed.startsWith("../")) {
     return {
-      baseDir: "/",
-      pattern: glob.slice(1),
+      baseDir: mentionedFileDir,
+      pattern: trimmed,
+    };
+  }
+
+  if (trimmed.startsWith("/")) {
+    return {
+      baseDir: filesystemRoot,
+      pattern: trimmed.slice(1),
     };
   }
 
   return {
     baseDir: cwd,
-    pattern: `**/${glob}`,
+    pattern: trimmed.startsWith("**/") ? trimmed : `**/${trimmed}`,
   };
 }
 ```
@@ -784,14 +829,19 @@ Even with the extension, some differences remain:
 
 ## Test Plan
 
-### Parser tests
+### Mentioned-guidance boundary tests
 
-- Extract `@docs/style.md`
-- Extract `@docs/**/*.md`
-- Ignore mentions inside fenced code blocks
-- Expand `@~/foo.md`
-- Expand absolute path mentions
-- Reject emails and non-path `@name` text
+Drive the public `MentionedGuidanceCatalog` interface rather than testing parser/glob helpers in isolation:
+
+- Direct `@docs/style.md` mentions activate the mentioned document immediately.
+- `@docs/**/*.md` mentions expand to multiple mentioned documents and respect `maxMentionGlobMatches`.
+- Mentioned documents with no `globs` frontmatter are always active.
+- Mentioned documents with `globs` frontmatter remain pending until `observePath()` receives a matching path.
+- Existing `**/*.ts` frontmatter globs are not double-prefixed.
+- `./local/**` and `../shared/**` frontmatter globs resolve relative to the mentioned file directory.
+- Mentions inside fenced code blocks, email addresses, and package names are ignored.
+- Absolute and home-relative mentions from project files emit security diagnostics or are blocked based on config.
+- Missing, unreadable, and oversized mentioned documents produce diagnostics.
 
 ### Discovery tests
 
@@ -799,14 +849,6 @@ Even with the extension, some differences remain:
 - Load ancestor files in stable order
 - Load subtree `AGENTS.md` after observing a path below it
 - Do not load sibling subtree files
-
-### Frontmatter/glob tests
-
-- No `globs`: always active
-- `*.test.ts` becomes `**/*.test.ts`
-- `src/components/**` becomes `**/src/components/**`
-- `./local/**` resolves relative to mentioned file directory
-- `../shared/**` resolves relative to mentioned file directory
 
 ### Pi integration tests
 

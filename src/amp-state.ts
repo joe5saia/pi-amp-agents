@@ -2,27 +2,18 @@ import { constants } from "node:fs";
 import { access, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import {
-	isToolCallEventType,
-	parseFrontmatter,
-	type ToolCallEvent,
-	type ToolResultEvent,
-} from "@mariozechner/pi-coding-agent";
-import fg from "fast-glob";
+import { isToolCallEventType, type ToolCallEvent, type ToolResultEvent } from "@mariozechner/pi-coding-agent";
 import type { AmpAgentsConfig } from "./amp-config.js";
-import { type GuidanceGlob, matchGuidanceGlobs, normalizeAmpGlobs } from "./amp-globs.js";
-import { containsGlobMagic, parseMentions, type RawMention, resolveMentionToken } from "./amp-mentions.js";
+import {
+	createMentionedGuidanceCatalog,
+	type MentionedGuidanceCatalog,
+	type MentionedGuidanceSnapshot,
+	type MentionSourceTrust,
+} from "./amp-mentioned-guidance.js";
 
 const AGENT_CANDIDATES = ["AGENTS.md", "AGENT.md", "CLAUDE.md"] as const;
 
 type AgentScope = "system" | "user" | "ancestor" | "cwd" | "subtree";
-
-export interface Mention {
-	readonly raw: string;
-	readonly sourcePath: string;
-	readonly resolvedPaths: readonly string[];
-	readonly diagnostics: readonly string[];
-}
 
 export interface AgentFile {
 	readonly path: string;
@@ -30,19 +21,15 @@ export interface AgentFile {
 	readonly scope: AgentScope;
 	active: boolean;
 	content: string;
-	mentions: readonly Mention[];
 }
 
-export interface GuidanceFile {
+interface AgentGuidanceFile {
 	readonly id: string;
 	readonly path: string;
 	readonly dir: string;
-	readonly kind: "agent" | "mentioned";
-	readonly sourceAgentPath?: string;
+	readonly kind: "agent";
 	rawContent: string;
 	body: string;
-	globs: readonly GuidanceGlob[];
-	alwaysInclude: boolean;
 	active: boolean;
 	activationReason?: string;
 }
@@ -52,15 +39,19 @@ interface ContextFile {
 	readonly content: string;
 }
 
-interface AmpMentionFrontmatter extends Record<string, unknown> {
-	readonly globs?: string | readonly string[];
+interface RenderableGuidanceFile {
+	readonly path: string;
+	readonly body: string;
+	readonly active: boolean;
+	readonly activationReason?: string;
 }
 
 export class AmpGuidanceState {
 	private cwd = "";
 	private config: AmpAgentsConfig | undefined;
+	private mentionedGuidance: MentionedGuidanceCatalog | undefined;
 	private readonly activeAgentFiles = new Map<string, AgentFile>();
-	private readonly guidanceFiles = new Map<string, GuidanceFile>();
+	private readonly guidanceFiles = new Map<string, AgentGuidanceFile>();
 	private readonly piLoadedContextPaths = new Set<string>();
 	private readonly observedPaths = new Set<string>();
 	private readonly diagnostics: string[] = [];
@@ -69,6 +60,13 @@ export class AmpGuidanceState {
 	async initialize(cwd: string, config: AmpAgentsConfig): Promise<void> {
 		this.cwd = path.resolve(cwd);
 		this.config = config;
+		this.mentionedGuidance = createMentionedGuidanceCatalog({
+			cwd: this.cwd,
+			maxGuidanceFileBytes: config.maxGuidanceFileBytes,
+			maxMentionGlobMatches: config.maxMentionGlobMatches,
+			allowAbsoluteMentionsFromProjectFiles: config.allowAbsoluteMentionsFromProjectFiles,
+			ignoredDirectories: config.ignoredDirectories,
+		});
 		this.activeAgentFiles.clear();
 		this.guidanceFiles.clear();
 		this.piLoadedContextPaths.clear();
@@ -148,13 +146,11 @@ export class AmpGuidanceState {
 	}
 
 	renderList(): string {
+		const mentionedSnapshot = this.mentionedSnapshot();
 		const activeAgents = Array.from(this.activeAgentFiles.values()).filter((file) => file.active);
-		const activeMentioned = Array.from(this.guidanceFiles.values()).filter(
-			(file) => file.kind === "mentioned" && file.active,
-		);
-		const pendingMentioned = Array.from(this.guidanceFiles.values()).filter(
-			(file) => file.kind === "mentioned" && !file.active,
-		);
+		const activeMentioned = mentionedSnapshot.files.filter((file) => file.active);
+		const pendingMentioned = mentionedSnapshot.files.filter((file) => !file.active);
+		const diagnostics = [...this.diagnostics, ...mentionedSnapshot.diagnostics];
 		const lines = ["# Amp-compatible AGENTS.md guidance", ""];
 		lines.push("## Active agent files", ...formatPaths(activeAgents.map((file) => `${file.path} (${file.scope})`)));
 		lines.push("", "## Active mentioned files", ...formatPaths(activeMentioned.map((file) => file.path)));
@@ -168,16 +164,13 @@ export class AmpGuidanceState {
 			),
 		);
 		lines.push("", "## Last observed paths", ...formatPaths(Array.from(this.observedPaths).slice(-20)));
-		lines.push("", "## Diagnostics", ...formatPaths(this.diagnostics));
+		lines.push("", "## Diagnostics", ...formatPaths(diagnostics));
 		return lines.join("\n");
 	}
 
 	renderDebug(): string {
 		const lines = ["# Amp-compatible AGENTS.md debug", ""];
-		for (const file of this.guidanceFiles.values()) {
-			if (file.kind !== "mentioned") {
-				continue;
-			}
+		for (const file of this.mentionedSnapshot().files) {
 			lines.push(`## ${file.path}`, `active: ${file.active ? "yes" : "no"}`);
 			if (file.activationReason) {
 				lines.push(`reason: ${file.activationReason}`);
@@ -232,16 +225,7 @@ export class AmpGuidanceState {
 		const normalizedPath = path.resolve(filePath);
 		this.observedPaths.add(normalizedPath);
 		await this.loadSubtreeAgentFiles(normalizedPath);
-		for (const file of this.guidanceFiles.values()) {
-			if (file.active || file.alwaysInclude) {
-				continue;
-			}
-			const match = matchGuidanceGlobs(file.globs, normalizedPath);
-			if (match) {
-				file.active = true;
-				file.activationReason = `${normalizedPath} matched ${match.glob.matcherPattern}`;
-			}
-		}
+		this.requireMentionedGuidance().observePath(normalizedPath);
 	}
 
 	private async loadSubtreeAgentFiles(filePath: string): Promise<void> {
@@ -283,21 +267,19 @@ export class AmpGuidanceState {
 		if (!content) {
 			return;
 		}
-		const mentions = await this.resolveMentions(normalizedPath, content);
 		this.activeAgentFiles.set(normalizedPath, {
 			path: normalizedPath,
 			dir: path.dirname(normalizedPath),
 			scope,
 			active: true,
 			content,
-			mentions,
 		});
 		this.upsertAgentGuidance(normalizedPath, content);
-		for (const mention of mentions) {
-			for (const resolvedPath of mention.resolvedPaths) {
-				await this.loadMentionedGuidance(resolvedPath, normalizedPath);
-			}
-		}
+		await this.requireMentionedGuidance().indexAgentFile({
+			path: normalizedPath,
+			content,
+			trust: mentionSourceTrustForScope(scope),
+		});
 	}
 
 	private upsertAgentGuidance(filePath: string, content: string): void {
@@ -315,103 +297,8 @@ export class AmpGuidanceState {
 			kind: "agent",
 			rawContent: content,
 			body: content,
-			globs: [],
-			alwaysInclude: true,
 			active: true,
 		});
-	}
-
-	private async loadMentionedGuidance(filePath: string, sourceAgentPath: string): Promise<void> {
-		if (!(await isReadableFile(filePath))) {
-			this.diagnostics.push(`Mentioned file does not exist or is unreadable: ${filePath}`);
-			return;
-		}
-		const normalizedPath = await normalizeExistingPath(filePath);
-		if (this.guidanceFiles.has(normalizedPath)) {
-			return;
-		}
-		const rawContent = await this.readGuidanceContent(normalizedPath);
-		if (!rawContent) {
-			return;
-		}
-		const parsed = parseFrontmatter<AmpMentionFrontmatter>(rawContent);
-		const globs = normalizeAmpGlobs(normalizeGlobs(parsed.frontmatter.globs), path.dirname(normalizedPath), this.cwd);
-		const alwaysInclude = globs.length === 0;
-		const file: GuidanceFile = {
-			id: normalizedPath,
-			path: normalizedPath,
-			dir: path.dirname(normalizedPath),
-			kind: "mentioned",
-			sourceAgentPath,
-			rawContent,
-			body: parsed.body.trim(),
-			globs,
-			alwaysInclude,
-			active: alwaysInclude,
-			...(alwaysInclude ? { activationReason: `Mentioned by ${sourceAgentPath}` } : {}),
-		};
-		this.guidanceFiles.set(normalizedPath, file);
-		if (!alwaysInclude) {
-			for (const observedPath of this.observedPaths) {
-				const match = matchGuidanceGlobs(globs, observedPath);
-				if (match) {
-					file.active = true;
-					file.activationReason = `${observedPath} matched ${match.glob.matcherPattern}`;
-					break;
-				}
-			}
-		}
-	}
-
-	private async resolveMentions(sourcePath: string, content: string): Promise<Mention[]> {
-		const rawMentions = parseMentions(content);
-		const mentions: Mention[] = [];
-		for (const rawMention of rawMentions) {
-			mentions.push(await this.resolveMention(sourcePath, rawMention));
-		}
-		return mentions;
-	}
-
-	private async resolveMention(sourcePath: string, mention: RawMention): Promise<Mention> {
-		const config = this.requireConfig();
-		const diagnostics: string[] = [];
-		const resolvedPattern = resolveMentionToken(mention.token, sourcePath);
-		const isLocalMention = path.isAbsolute(mention.token) || mention.token.startsWith("~/");
-		if (!config.allowAbsoluteMentionsFromProjectFiles && isLocalMention) {
-			diagnostics.push(`Blocked local mention ${mention.token} in ${sourcePath}:${mention.line}`);
-			return { raw: mention.token, sourcePath, resolvedPaths: [], diagnostics };
-		}
-		if (isLocalMention) {
-			diagnostics.push(`Security note: ${sourcePath} mentions local path ${mention.token}`);
-		}
-		let resolvedPaths: string[];
-		if (containsGlobMagic(mention.token)) {
-			resolvedPaths = await this.expandMentionGlob(resolvedPattern, sourcePath);
-		} else {
-			resolvedPaths = [resolvedPattern];
-		}
-		for (const diagnostic of diagnostics) {
-			this.diagnostics.push(diagnostic);
-		}
-		return { raw: mention.token, sourcePath, resolvedPaths, diagnostics };
-	}
-
-	private async expandMentionGlob(pattern: string, sourcePath: string): Promise<string[]> {
-		const config = this.requireConfig();
-		const matches = await fg(toFastGlobPattern(pattern), {
-			dot: true,
-			onlyFiles: true,
-			unique: true,
-			absolute: true,
-			suppressErrors: true,
-			ignore: config.ignoredDirectories.map((dir) => `**/${dir}/**`),
-		});
-		if (matches.length > config.maxMentionGlobMatches) {
-			this.diagnostics.push(
-				`${sourcePath} mention ${pattern} matched ${matches.length} files; using first ${config.maxMentionGlobMatches}.`,
-			);
-		}
-		return matches.slice(0, config.maxMentionGlobMatches).map((match) => path.resolve(match));
 	}
 
 	private async readGuidanceContent(filePath: string): Promise<string | undefined> {
@@ -452,16 +339,23 @@ export class AmpGuidanceState {
 		return undefined;
 	}
 
-	private renderableGuidanceFiles(): GuidanceFile[] {
-		return Array.from(this.guidanceFiles.values()).filter((file) => {
-			if (!file.active) {
-				return false;
+	private renderableGuidanceFiles(): RenderableGuidanceFile[] {
+		const files: RenderableGuidanceFile[] = [];
+		const seenPaths = new Set<string>();
+		for (const file of [...this.guidanceFiles.values(), ...this.mentionedSnapshot().files]) {
+			if (!file.active || seenPaths.has(file.path)) {
+				continue;
 			}
-			return this.config?.mode === "amp-strict" || !this.piLoadedContextPaths.has(file.path);
-		});
+			if (this.config?.mode !== "amp-strict" && this.piLoadedContextPaths.has(file.path)) {
+				continue;
+			}
+			seenPaths.add(file.path);
+			files.push(file);
+		}
+		return files;
 	}
 
-	private renderGuidance(files: readonly GuidanceFile[]): string | undefined {
+	private renderGuidance(files: readonly RenderableGuidanceFile[]): string | undefined {
 		if (files.length === 0) {
 			return undefined;
 		}
@@ -502,19 +396,27 @@ export class AmpGuidanceState {
 		return parts.some((part) => config.ignoredDirectories.includes(part));
 	}
 
+	private mentionedSnapshot(): MentionedGuidanceSnapshot {
+		return this.requireMentionedGuidance().snapshot();
+	}
+
 	private requireConfig(): AmpAgentsConfig {
 		if (!this.config) {
 			throw new Error("AmpGuidanceState is not initialized.");
 		}
 		return this.config;
 	}
+
+	private requireMentionedGuidance(): MentionedGuidanceCatalog {
+		if (!this.mentionedGuidance) {
+			throw new Error("AmpGuidanceState is not initialized.");
+		}
+		return this.mentionedGuidance;
+	}
 }
 
-function normalizeGlobs(globs: string | readonly string[] | undefined): string[] {
-	if (Array.isArray(globs)) {
-		return globs.filter((glob) => glob.trim().length > 0);
-	}
-	return typeof globs === "string" && globs.trim().length > 0 ? [globs] : [];
+function mentionSourceTrustForScope(scope: AgentScope): MentionSourceTrust {
+	return scope === "system" || scope === "user" ? "local" : "project";
 }
 
 async function isReadableFile(filePath: string): Promise<boolean> {
@@ -533,10 +435,6 @@ async function normalizeExistingPath(filePath: string): Promise<string> {
 	} catch {
 		return path.resolve(filePath);
 	}
-}
-
-function toFastGlobPattern(pattern: string): string {
-	return pattern.split(path.sep).join("/");
 }
 
 function formatPaths(paths: readonly string[]): string[] {
